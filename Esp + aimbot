@@ -1,0 +1,917 @@
+// ==UserScript==
+// @name         2v2.io ESP + Lock-On Head Aimbot
+// @namespace    venice
+// @version      1.1.0
+// @description  ESP boxes + lock-on head aimbot (silent aim, triggerbot) for 2v2.io, floating menu with rebindable keys
+// @match        *://2v2.io/*
+// @match        *://*.2v2.io/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  const ROOM = 0x0d;
+  const SHOOT = 57;
+  const REJECT = 88;
+  const STORE = "v2esp.cfg.v1";
+
+  const DEFAULTS = {
+    esp: true,
+    box: true,
+    name: true,
+    dist: true,
+    headDot: true,
+    line: false,
+    maxDist: 250,
+    aim: true,
+    aimAlways: false,
+    silent: true,
+    visualLock: true,
+    lockStrength: 0.35,
+    fov: 220,
+    fovCircle: true,
+    forceHead: true,
+    trigger: false,
+    triggerPx: 24,
+  };
+
+  const DEFAULT_BINDS = {
+    menu: "Insert",
+    esp: "KeyF",
+    box: "KeyB",
+    name: "KeyN",
+    dist: "KeyM",
+    head: "KeyG",
+    line: "KeyL",
+    aim: "KeyX",
+    head2: "KeyY",
+    always: "KeyU",
+    drag: "KeyJ",
+    trig: "KeyT",
+    ring: "KeyO",
+  };
+
+  const HOLD_BINDS = new Set(["aim"]);
+
+  const CFG = Object.assign({}, DEFAULTS);
+  const BINDS = Object.assign({}, DEFAULT_BINDS);
+
+  const S = {
+    enemies: new Map(),
+    localSession: null,
+    P: null, Pt: 0, V: null, Vt: 0, VP: null, VPt: 0, p5: 1.4,
+    canvas: null, ctx: null,
+    panel: null, gear: null, logEl: null, statEl: null,
+    logs: [],
+    locked: null,
+    lastShot: 0,
+    held: Object.create(null),
+    binding: null,
+    seen: new Set(),
+  };
+
+  /* ---------------- utils ---------------- */
+
+  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const now = () => performance.now();
+
+  function log(line, color) {
+    S.logs.push({ t: line, c: color || "#8a8a8a" });
+    if (S.logs.length > 80) S.logs.shift();
+    if (!S.logEl) return;
+    S.logEl.innerHTML = S.logs
+      .map((l) => '<div style="color:' + l.c + ';word-break:break-all">' + esc(l.t) + "</div>")
+      .join("");
+    S.logEl.scrollTop = S.logEl.scrollHeight;
+  }
+
+  function prettyKey(code) {
+    if (!code) return "—";
+    if (code.startsWith("Key")) return code.slice(3);
+    if (code.startsWith("Digit")) return code.slice(5);
+    if (code.startsWith("Numpad")) return "NUM" + code.slice(6);
+    const map = {
+      Space: "SPACE", ShiftLeft: "LSHIFT", ShiftRight: "RSHIFT",
+      ControlLeft: "LCTRL", ControlRight: "RCTRL", AltLeft: "LALT", AltRight: "RALT",
+      ArrowUp: "UP", ArrowDown: "DOWN", ArrowLeft: "LEFT", ArrowRight: "RIGHT",
+      Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/", Backslash: "\\",
+      BracketLeft: "[", BracketRight: "]", Backquote: "`", Minus: "-", Equal: "=",
+    };
+    return map[code] || code.toUpperCase();
+  }
+
+  function save() {
+    try {
+      localStorage.setItem(STORE, JSON.stringify({ c: CFG, b: BINDS }));
+    } catch (e) {}
+  }
+
+  function load() {
+    try {
+      const raw = localStorage.getItem(STORE);
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      if (d && d.c) for (const k in DEFAULTS) if (k in d.c) CFG[k] = d.c[k];
+      if (d && d.b) for (const k in DEFAULT_BINDS) if (k in d.b) BINDS[k] = d.b[k];
+    } catch (e) {}
+  }
+
+  /* ---------------- msgpack ---------------- */
+
+  function bytesOf(data) {
+    if (data == null) return null;
+    if (typeof data === "string") {
+      const u = new Uint8Array(data.length);
+      for (let i = 0; i < data.length; i++) u[i] = data.charCodeAt(i) & 255;
+      return u;
+    }
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    return null;
+  }
+
+  function mpRead(buf, i) {
+    if (i >= buf.length) return [null, i];
+    const b = buf[i];
+    if (b <= 0x7f) return [b, i + 1];
+    if (b >= 0xe0) return [b - 256, i + 1];
+    if (b >= 0xa0 && b <= 0xbf) {
+      const n = b - 0xa0;
+      let s = "";
+      for (let k = 0; k < n; k++) s += String.fromCharCode(buf[i + 1 + k]);
+      return [s, i + 1 + n];
+    }
+    if (b === 0xd9) {
+      const n = buf[i + 1];
+      let s = "";
+      for (let k = 0; k < n; k++) s += String.fromCharCode(buf[i + 2 + k]);
+      return [s, i + 2 + n];
+    }
+    if (b === 0xc0) return [null, i + 1];
+    if (b === 0xc2) return [false, i + 1];
+    if (b === 0xc3) return [true, i + 1];
+    if (b === 0xcc) return [buf[i + 1], i + 2];
+    if (b === 0xcd) return [(buf[i + 1] << 8) | buf[i + 2], i + 3];
+    if (b === 0xce) return [((buf[i + 1] << 24) | (buf[i + 2] << 16) | (buf[i + 3] << 8) | buf[i + 4]) >>> 0, i + 5];
+    if (b === 0xd0) { let v = buf[i + 1]; if (v > 127) v -= 256; return [v, i + 2]; }
+    if (b === 0xd1) { let v = (buf[i + 1] << 8) | buf[i + 2]; if (v > 32767) v -= 65536; return [v, i + 3]; }
+    if (b === 0xd2) return [(buf[i + 1] << 24) | (buf[i + 2] << 16) | (buf[i + 3] << 8) | buf[i + 4] | 0, i + 5];
+    if (b === 0xca) return [new DataView(buf.buffer, buf.byteOffset + i + 1, 4).getFloat32(0, false), i + 5];
+    if (b === 0xcb) return [new DataView(buf.buffer, buf.byteOffset + i + 1, 8).getFloat64(0, false), i + 9];
+    if (b >= 0x80 && b <= 0x8f) {
+      const n = b - 0x80, o = {};
+      let p = i + 1;
+      for (let k = 0; k < n; k++) { let key, val; [key, p] = mpRead(buf, p); [val, p] = mpRead(buf, p); o[key] = val; }
+      return [o, p];
+    }
+    if (b === 0xde) {
+      const n = (buf[i + 1] << 8) | buf[i + 2], o = {};
+      let p = i + 3;
+      for (let k = 0; k < n; k++) { let key, val; [key, p] = mpRead(buf, p); [val, p] = mpRead(buf, p); o[key] = val; }
+      return [o, p];
+    }
+    if (b >= 0x90 && b <= 0x9f) {
+      const n = b - 0x90, a = [];
+      let p = i + 1;
+      for (let k = 0; k < n; k++) { let v; [v, p] = mpRead(buf, p); a.push(v); }
+      return [a, p];
+    }
+    if (b === 0xdc) {
+      const n = (buf[i + 1] << 8) | buf[i + 2], a = [];
+      let p = i + 3;
+      for (let k = 0; k < n; k++) { let v; [v, p] = mpRead(buf, p); a.push(v); }
+      return [a, p];
+    }
+    return [null, i + 1];
+  }
+
+  function mpStr(s) {
+    s = s == null ? "" : String(s);
+    const bytes = [];
+    for (let i = 0; i < s.length; i++) bytes.push(s.charCodeAt(i) & 255);
+    if (bytes.length < 32) {
+      const o = new Uint8Array(1 + bytes.length);
+      o[0] = 0xa0 + bytes.length;
+      o.set(bytes, 1);
+      return o;
+    }
+    const o = new Uint8Array(2 + bytes.length);
+    o[0] = 0xd9; o[1] = bytes.length;
+    o.set(bytes, 2);
+    return o;
+  }
+
+  function mpInt(n) {
+    n = n | 0;
+    if (n >= 0 && n <= 0x7f) return new Uint8Array([n]);
+    if (n < 0 && n >= -32) return new Uint8Array([n & 0xff]);
+    if (n >= 0 && n <= 0xff) return new Uint8Array([0xcc, n]);
+    if (n >= -128 && n <= 127) return new Uint8Array([0xd0, n & 0xff]);
+    if (n >= 0 && n <= 0xffff) return new Uint8Array([0xcd, (n >> 8) & 255, n & 255]);
+    const o = new Uint8Array(5);
+    o[0] = 0xd2; o[1] = (n >> 24) & 255; o[2] = (n >> 16) & 255; o[3] = (n >> 8) & 255; o[4] = n & 255;
+    return o;
+  }
+
+  function mpF32(f) {
+    const o = new Uint8Array(5);
+    o[0] = 0xca;
+    new DataView(o.buffer).setFloat32(1, Number(f) || 0, false);
+    return o;
+  }
+
+  function cat(arrs) {
+    let n = 0;
+    for (const a of arrs) n += a.length;
+    const o = new Uint8Array(n);
+    let p = 0;
+    for (const a of arrs) { o.set(a, p); p += a.length; }
+    return o;
+  }
+
+  const ORDER = ["targetId", "amount", "gunID", "hitX", "hitY", "hitZ", "hitName", "id"];
+
+  function buildShoot(body) {
+    const keys = ORDER.concat(Object.keys(body).filter((k) => ORDER.indexOf(k) === -1));
+    const parts = [new Uint8Array([ROOM, SHOOT, 0x80 + keys.length])];
+    for (const k of keys) {
+      parts.push(mpStr(k));
+      if (k === "targetId") parts.push(mpStr(body.targetId || ""));
+      else if (k === "hitX" || k === "hitY" || k === "hitZ") parts.push(mpF32(body[k]));
+      else parts.push(mpInt(body[k] == null ? 0 : body[k]));
+    }
+    return cat(parts);
+  }
+
+  /* ---------------- ids / registry ---------------- */
+
+  function validId(s) {
+    if (typeof s !== "string") return false;
+    if (s.length < 6 || s.length > 20) return false;
+    if (s === S.localSession) return false;
+    if (s.indexOf("2v2") === 0) return false;
+    if (!/^[A-Za-z0-9_-]+$/.test(s)) return false;
+    if (!/[A-Za-z]/.test(s) || !/[0-9]/.test(s)) return false;
+    if (/^[0-9a-f]+$/i.test(s) && !/[A-Z]/.test(s)) return false;
+    return true;
+  }
+
+  function remember(id, x, y, z, kind) {
+    if (!validId(id)) return;
+    if (!isFinite(x) || !isFinite(y) || !isFinite(z)) return;
+    if (Math.abs(x) > 20000 || Math.abs(z) > 20000) return;
+    const off = kind === "head" ? 1.35 : kind === "body" ? 0.85 : 1.0;
+    S.enemies.set(id, { id: id, x: +x, y: +y - off, z: +z, t: now() });
+    if (!S.seen.has(id)) {
+      S.seen.add(id);
+      log("target " + id, "#6cf");
+    }
+  }
+
+  const NUMK = ["x", "y", "z", "px", "py", "pz", "posX", "posY", "posZ", "pX", "pY", "pZ"];
+  const IDK = ["id", "targetId", "playerId", "pid", "uid", "userId", "entityId"];
+
+  function harvest(v, depth) {
+    if (!v || depth > 4) return;
+    if (Array.isArray(v)) {
+      if (v.length >= 4 && validId(v[0]) && [1, 2, 3].every((i) => typeof v[i] === "number")) {
+        remember(v[0], v[1], v[2], v[3], "pos");
+      } else if (v.length >= 5 && validId(v[0]) && [2, 3, 4].every((i) => typeof v[i] === "number")) {
+        remember(v[0], v[2], v[3], v[4], "pos");
+      }
+      for (const item of v.slice(0, 40)) if (item && typeof item === "object") harvest(item, depth + 1);
+      return;
+    }
+    if (typeof v !== "object") return;
+
+    let id = null;
+    for (const k of IDK) if (validId(v[k])) { id = v[k]; break; }
+    if (id) {
+      let x, y, z;
+      for (const k of NUMK) {
+        if (typeof v[k] === "number") {
+          if (x === undefined) x = v[k];
+          else if (y === undefined) y = v[k];
+          else { z = v[k]; break; }
+        }
+      }
+      if (x !== undefined && y !== undefined && z !== undefined) remember(id, x, y, z, "pos");
+    }
+    let n = 0;
+    for (const k in v) {
+      if (++n > 40) break;
+      const c = v[k];
+      if (c && typeof c === "object") harvest(c, depth + 1);
+    }
+  }
+
+  /* ---------------- WebGL matrices ---------------- */
+
+  function feedMatrix(m) {
+    if (!m || m.length !== 16) return;
+    const t = now();
+    const z = (a) => Math.abs(a) < 1e-4;
+    if (z(m[15]) && m[11] < -0.5) {
+      if (z(m[3]) && z(m[7]) && z(m[12]) && z(m[13]) && z(m[14])) {
+        S.P = Float32Array.from(m); S.Pt = t; S.p5 = m[5] || 1.4;
+      } else {
+        S.VP = Float32Array.from(m); S.VPt = t;
+      }
+    } else if (Math.abs(m[15] - 1) < 1e-3 && z(m[11]) && z(m[3]) && z(m[7])) {
+      S.V = Float32Array.from(m); S.Vt = t;
+    }
+  }
+
+  function hookGL() {
+    const protos = [];
+    if (window.WebGLRenderingContext) protos.push(WebGLRenderingContext.prototype);
+    if (window.WebGL2RenderingContext) protos.push(WebGL2RenderingContext.prototype);
+    for (const p of protos) {
+      const orig = p.uniformMatrix4fv;
+      if (!orig || orig.__esp) continue;
+      p.uniformMatrix4fv = function () {
+        try { feedMatrix(arguments[2]); } catch (e) {}
+        return orig.apply(this, arguments);
+      };
+      p.uniformMatrix4fv.__esp = true;
+    }
+  }
+
+  function mul4(a, b) {
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++)
+      for (let r = 0; r < 4; r++) {
+        let s = 0;
+        for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+        o[c * 4 + r] = s;
+      }
+    return o;
+  }
+
+  function activeVP(t) {
+    if (S.VP && t - S.VPt < 100) return S.VP;
+    if (S.P && S.V && t - S.Pt < 250 && t - S.Vt < 250) return mul4(S.P, S.V);
+    return null;
+  }
+
+  function project(vp, x, y, z, W, H) {
+    const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+    const cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+    const cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+    if (cw <= 0.05) return null;
+    return { x: (cx / cw * 0.5 + 0.5) * W, y: (1 - (cy / cw * 0.5 + 0.5)) * H, w: cw };
+  }
+
+  /* ---------------- aim ---------------- */
+
+  function aimActive() {
+    if (!CFG.aim) return false;
+    if (CFG.aimAlways) return true;
+    return !!S.held.aim;
+  }
+
+  function pickTarget(vp, W, H) {
+    const cx = W / 2, cy = H / 2;
+    let best = null, bestD = Infinity;
+    const t = now();
+    for (const e of S.enemies.values()) {
+      if (t - e.t > 4000) continue;
+      const p = project(vp, e.x, e.y + 1.35, e.z, W, H);
+      if (!p || p.w > CFG.maxDist) continue;
+      const d = Math.hypot(p.x - cx, p.y - cy);
+      if (d > CFG.fov) continue;
+      if (d < bestD) { bestD = d; best = e; }
+    }
+    return best;
+  }
+
+  function applyAim(body) {
+    const vp = activeVP(now());
+    if (!vp) return null;
+    const e = pickTarget(vp, innerWidth, innerHeight);
+    S.locked = e ? e.id : null;
+    if (!e) return null;
+    const out = {};
+    for (const k in body) out[k] = body[k];
+    out.targetId = e.id;
+    out.hitX = e.x;
+    out.hitY = e.y + (CFG.forceHead ? 1.35 : 0.95);
+    out.hitZ = e.z;
+    if (CFG.forceHead) out.hitName = 4;
+    return out;
+  }
+
+  function visualLockTick() {
+    if (!CFG.visualLock || !aimActive() || !S.locked) return;
+    const e = S.enemies.get(S.locked);
+    if (!e) return;
+    const vp = activeVP(now());
+    if (!vp) return;
+    const p = project(vp, e.x, e.y + 1.35, e.z, innerWidth, innerHeight);
+    if (!p) return;
+    const dx = p.x - innerWidth / 2, dy = p.y - innerHeight / 2;
+    if (Math.abs(dx) < 1.5 && Math.abs(dy) < 1.5) return;
+    window.dispatchEvent(new MouseEvent("mousemove", {
+      movementX: dx * CFG.lockStrength,
+      movementY: dy * CFG.lockStrength,
+      bubbles: true,
+    }));
+  }
+
+  function triggerTick() {
+    if (!CFG.trigger || !aimActive() || !S.locked) return;
+    const e = S.enemies.get(S.locked);
+    if (!e) return;
+    const vp = activeVP(now());
+    if (!vp) return;
+    const p = project(vp, e.x, e.y + 1.35, e.z, innerWidth, innerHeight);
+    if (!p) return;
+    if (Math.hypot(p.x - innerWidth / 2, p.y - innerHeight / 2) > CFG.triggerPx) return;
+    if (now() - S.lastShot < 90) return;
+    S.lastShot = now();
+    const c = document.querySelector("canvas");
+    if (!c) return;
+    c.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, buttons: 1 }));
+    setTimeout(() => c.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0 })), 18);
+  }
+
+  /* ---------------- ws hooks ---------------- */
+
+  function onOut(data) {
+    const b = bytesOf(data);
+    if (!b || b.length < 3 || b[0] !== ROOM || b[1] !== SHOOT) return data;
+    const [body] = mpRead(b, 2);
+    if (!body || typeof body !== "object" || !("hitX" in body)) return data;
+
+    if (body.targetId) remember(body.targetId, body.hitX, body.hitY, body.hitZ, body.hitName === 4 ? "head" : "body");
+    if (!aimActive() || !CFG.silent) return data;
+
+    const next = applyAim(body);
+    if (!next) return data;
+    try {
+      const built = buildShoot(next);
+      log("AIM " + next.targetId + " hs=" + next.hitName, "#ff6ad5");
+      return built.buffer.slice(built.byteOffset, built.byteOffset + built.byteLength);
+    } catch (e) {
+      log("rebuild fail " + e, "#f66");
+      return data;
+    }
+  }
+
+  function onIn(data) {
+    const b = bytesOf(data);
+    if (!b || b.length < 2 || b[0] !== ROOM) return;
+    const [body] = mpRead(b, 2);
+    if (!body || typeof body !== "object") return;
+    if (b[1] === SHOOT && body.targetId) {
+      remember(body.targetId, body.hitX, body.hitY, body.hitZ, body.hitName === 4 ? "head" : "body");
+    } else if (b[1] === REJECT) {
+      if (body.targetId) S.enemies.delete(body.targetId);
+    } else {
+      harvest(body, 0);
+    }
+  }
+
+  function installWs() {
+    const Native = window.WebSocket;
+    if (!Native || Native.__espHook) return;
+
+    const send = Native.prototype.send;
+    Native.prototype.send = function (data) {
+      let out = data;
+      try { out = onOut(data); } catch (e) {}
+      return send.call(this, out);
+    };
+
+    const add = Native.prototype.addEventListener;
+    Native.prototype.addEventListener = function (type, fn, opts) {
+      if (String(type).toLowerCase() === "message" && typeof fn === "function") {
+        const wrap = function (ev) {
+          try { onIn(ev.data); } catch (e) {}
+          return fn.apply(this, arguments);
+        };
+        return add.call(this, type, wrap, opts);
+      }
+      return add.apply(this, arguments);
+    };
+
+    try {
+      const desc = Object.getOwnPropertyDescriptor(Native.prototype, "onmessage");
+      Object.defineProperty(Native.prototype, "onmessage", {
+        configurable: true,
+        enumerable: true,
+        get() { return this.__msg || null; },
+        set(fn) {
+          this.__msg = fn;
+          const self = this;
+          const wrap = function (ev) {
+            try { onIn(ev.data); } catch (e) {}
+            if (typeof self.__msg === "function") return self.__msg.apply(self, arguments);
+          };
+          if (desc && desc.set) desc.set.call(this, wrap);
+          else { try { add.call(this, "message", wrap); } catch (e) {} }
+        },
+      });
+    } catch (e) {}
+
+    const C = function (url, protos) {
+      const ws = protos !== undefined ? new Native(url, protos) : new Native(url);
+      try {
+        ws.addEventListener("message", (ev) => { try { onIn(ev.data); } catch (e) {} });
+        const m = String(url).match(/sessionId=([^&]+)/);
+        if (m) S.localSession = decodeURIComponent(m[1]);
+      } catch (e) {}
+      return ws;
+    };
+    C.prototype = Native.prototype;
+    C.CONNECTING = Native.CONNECTING;
+    C.OPEN = Native.OPEN;
+    C.CLOSING = Native.CLOSING;
+    C.CLOSED = Native.CLOSED;
+    C.__espHook = true;
+    try { window.WebSocket = C; } catch (e) {}
+  }
+
+  /* ---------------- overlay ---------------- */
+
+  function ensureCanvas() {
+    if (S.canvas) return;
+    const c = document.createElement("canvas");
+    c.style.cssText = "position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:2147483646";
+    document.documentElement.appendChild(c);
+    S.canvas = c;
+    S.ctx = c.getContext("2d");
+    const size = () => { c.width = innerWidth * devicePixelRatio; c.height = innerHeight * devicePixelRatio; };
+    size();
+    addEventListener("resize", size);
+  }
+
+  function draw() {
+    if (!S.canvas) return;
+    const ctx = S.ctx;
+    const W = innerWidth, H = innerHeight;
+    ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    if (CFG.fovCircle && CFG.aim) {
+      ctx.beginPath();
+      ctx.arc(W / 2, H / 2, CFG.fov, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(0,180,255,0.25)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+
+    const vp = activeVP(now());
+    if (!vp) {
+      if (S.statEl) S.statEl.textContent = "waiting for camera matrix";
+      return;
+    }
+
+    const t = now();
+    let count = 0;
+    for (const e of S.enemies.values()) {
+      if (t - e.t > 20000) { S.enemies.delete(e.id); continue; }
+      const head = project(vp, e.x, e.y + 1.35, e.z, W, H);
+      const feet = project(vp, e.x, e.y, e.z, W, H);
+      if (!head || !feet || feet.w > CFG.maxDist) continue;
+      count++;
+
+      const px = (S.p5 * H) / (2 * feet.w);
+      const h = Math.max(18, 1.8 * px);
+      const w = h * 0.5;
+      const locked = e.id === S.locked;
+      const fresh = t - e.t < 3000;
+
+      if (CFG.esp && CFG.box) {
+        ctx.strokeStyle = locked ? "#ff2d55" : fresh ? "#4fc3f7" : "rgba(79,195,247,0.45)";
+        ctx.lineWidth = locked ? 2 : 1.2;
+        ctx.strokeRect(head.x - w / 2, head.y, w, h);
+      }
+      if (CFG.headDot) {
+        ctx.beginPath();
+        ctx.arc(head.x, head.y, locked ? 3.5 : 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = locked ? "#ff2d55" : "#4fc3f7";
+        ctx.fill();
+      }
+      if (CFG.line) {
+        ctx.beginPath();
+        ctx.moveTo(W / 2, H / 2);
+        ctx.lineTo(head.x, head.y);
+        ctx.strokeStyle = "rgba(255,255,255,0.15)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      if (CFG.name) {
+        ctx.font = "600 11px ui-monospace,monospace";
+        ctx.fillStyle = locked ? "#ff2d55" : "#dbeafe";
+        ctx.fillText(e.id, head.x - w / 2, head.y - 4);
+      }
+      if (CFG.dist) {
+        ctx.font = "500 10px ui-monospace,monospace";
+        ctx.fillStyle = "#93c5fd";
+        ctx.fillText(Math.round(feet.w) + "m", head.x - w / 2, head.y + h + 11);
+      }
+    }
+    if (S.statEl) S.statEl.textContent = count + " tracked · " + (S.locked ? "LOCK " + S.locked : "no lock");
+  }
+
+  /* ---------------- loop ---------------- */
+
+  function loop() {
+    try {
+      draw();
+      if (aimActive()) { visualLockTick(); triggerTick(); }
+    } catch (e) {}
+    requestAnimationFrame(loop);
+  }
+
+  /* ---------------- feature table ---------------- */
+
+  const FEATURES = [
+    {
+      section: "ESP",
+      items: [
+        { k: "esp", b: "esp", label: "ESP master", desc: "Show tracked players on screen" },
+        { k: "box", b: "box", label: "Boxes", desc: "2D box around each target" },
+        { k: "name", b: "name", label: "Names", desc: "Player id above the box" },
+        { k: "dist", b: "dist", label: "Distance", desc: "Metres below the box" },
+        { k: "headDot", b: "head", label: "Head marker", desc: "Dot on the head anchor" },
+        { k: "line", b: "line", label: "Tracers", desc: "Line from crosshair to target" },
+      ],
+    },
+    {
+      section: "AIM",
+      items: [
+        { k: "aim", b: "aim", label: "Aimbot", desc: "Rewrite shots onto the head", hold: true },
+        { k: "forceHead", b: "head2", label: "Always head", desc: "Hitbox 4 instead of body" },
+        { k: "aimAlways", b: "always", label: "Always on", desc: "Lock without holding a key" },
+        { k: "visualLock", b: "drag", label: "Drag crosshair", desc: "Pull your view onto target" },
+      ],
+    },
+    {
+      section: "EXTRA",
+      items: [
+        { k: "trigger", b: "trig", label: "Triggerbot", desc: "Fire when head is in radius", hold: true },
+        { k: "fovCircle", b: "ring", label: "FOV ring", desc: "Draw the aim FOV circle" },
+      ],
+    },
+  ];
+
+  const SLIDERS = [
+    { k: "fov", label: "FOV", min: 40, max: 600, step: 1 },
+    { k: "maxDist", label: "Max dist", min: 20, max: 600, step: 1 },
+    { k: "lockStrength", label: "Lock force", min: 0.05, max: 1, step: 0.05 },
+  ];
+
+  /* ---------------- gui ---------------- */
+
+  function setChip(bindId) {
+    const el = S.panel && S.panel.querySelector('[data-bind="' + bindId + '"]');
+    if (el) el.textContent = prettyKey(BINDS[bindId]);
+  }
+
+  function syncFeature(k) {
+    const el = S.panel && S.panel.querySelector('[data-k="' + k + '"]');
+    if (el) el.checked = !!CFG[k];
+  }
+
+  function toggleFeature(k) {
+    CFG[k] = !CFG[k];
+    syncFeature(k);
+    save();
+    log((CFG[k] ? "on  " : "off ") + k, CFG[k] ? "#4ade80" : "#71717a");
+  }
+
+  function buildPanel() {
+    if (S.panel) return;
+    const d = document.createElement("div");
+    d.style.cssText =
+      "position:fixed;top:56px;left:16px;z-index:2147483647;width:320px;background:#0a0a0c;" +
+      "border:1px solid #1e1e24;border-radius:12px;color:#cbd5e1;overflow:hidden;display:none;" +
+      "font:12px/1.45 ui-monospace,monospace;box-shadow:0 18px 44px rgba(0,0,0,.85)";
+
+    let html =
+      '<div data-hd style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;' +
+      'background:#111116;border-bottom:1px solid #1c1c22;cursor:move">' +
+      '<b style="color:#fff;letter-spacing:.5px">2V2 ESP <span style="color:#4fc3f7;font-size:10px">v1.1</span></b>' +
+      '<span style="display:flex;gap:6px;align-items:center">' +
+      '<button data-bind="menu" class="chip" style="border:1px solid #27272a;background:#0f0f13;color:#93c5fd;' +
+      'border-radius:5px;padding:2px 6px;font:inherit;font-size:10px;cursor:pointer">Insert</button>' +
+      '<button data-min style="border:1px solid #27272a;background:#0f0f13;color:#a1a1aa;border-radius:5px;' +
+      'padding:2px 7px;font:inherit;font-size:11px;cursor:pointer">–</button></span></div>' +
+      '<div data-body style="padding:10px 12px;max-height:66vh;overflow-y:auto;display:flex;flex-direction:column;gap:9px">';
+
+    for (const group of FEATURES) {
+      html += '<div style="font-size:9px;letter-spacing:1.6px;color:#52525b;margin-top:2px">' + group.section + "</div>";
+      for (const it of group.items) {
+        html +=
+          '<div style="display:flex;gap:8px;align-items:center;background:#111116;border:1px solid #1c1c22;' +
+          'border-radius:8px;padding:7px 9px">' +
+          '<div style="flex:1;min-width:0"><div>' + it.label + "</div>" +
+          '<div style="font-size:9.5px;color:#52525b;line-height:1.35">' + it.desc + "</div></div>" +
+          '<button data-bind="' + it.b + '" style="border:1px solid #27272a;background:#0f0f13;color:#93c5fd;' +
+          'border-radius:5px;padding:2px 5px;font:inherit;font-size:10px;cursor:pointer;min-width:30px' +
+          (it.hold ? ";border-color:#3f2d4a;color:#e879f9" : "") + '">' + prettyKey(BINDS[it.b]) + "</button>" +
+          '<input type="checkbox" data-k="' + it.k + '" style="accent-color:#4fc3f7;cursor:pointer">' +
+          "</div>";
+      }
+    }
+
+    html += '<div style="font-size:9px;letter-spacing:1.6px;color:#52525b;margin-top:2px">TUNING</div>';
+    for (const sl of SLIDERS) {
+      html +=
+        '<div style="background:#111116;border:1px solid #1c1c22;border-radius:8px;padding:7px 9px">' +
+        '<div style="display:flex;justify-content:space-between;margin-bottom:3px"><span>' + sl.label +
+        '</span><span data-v="' + sl.k + '" style="color:#4fc3f7">' + CFG[sl.k] + "</span></div>" +
+        '<input data-s="' + sl.k + '" type="range" min="' + sl.min + '" max="' + sl.max + '" step="' + sl.step +
+        '" value="' + CFG[sl.k] + '" style="width:100%;accent-color:#4fc3f7"></div>';
+    }
+
+    html +=
+      '<div style="display:flex;gap:6px"><button data-reset style="flex:1;border:1px solid #27272a;' +
+      'background:#0f0f13;color:#f87171;border-radius:7px;padding:6px;font:inherit;font-size:10px;' +
+      'cursor:pointer">Reset defaults</button>' +
+      '<button data-clear style="flex:1;border:1px solid #27272a;background:#0f0f13;color:#a1a1aa;' +
+      'border-radius:7px;padding:6px;font:inherit;font-size:10px;cursor:pointer">Clear targets</button></div>' +
+      '<div data-stat style="font-size:10px;color:#52525b">idle</div>' +
+      '<div data-log style="height:104px;overflow:auto;background:#08080a;border:1px solid #1a1a20;' +
+      'border-radius:8px;padding:7px;font-size:10px"></div>' +
+      '<div style="font-size:9px;color:#3f3f46;line-height:1.5">Click a key chip, then press the key to rebind ' +
+      "(Esc cancels, Backspace clears). Pink chips are hold keys.</div></div>";
+
+    d.innerHTML = html;
+    document.documentElement.appendChild(d);
+    S.panel = d;
+    S.logEl = d.querySelector("[data-log]");
+    S.statEl = d.querySelector("[data-stat]");
+
+    d.querySelectorAll('input[type="checkbox"]').forEach((el) => {
+      el.checked = !!CFG[el.dataset.k];
+      el.onchange = () => { CFG[el.dataset.k] = el.checked; save(); };
+    });
+    d.querySelectorAll('input[type="range"]').forEach((el) => {
+      el.oninput = () => {
+        CFG[el.dataset.s] = parseFloat(el.value);
+        const v = d.querySelector('[data-v="' + el.dataset.s + '"]');
+        if (v) v.textContent = el.value;
+        save();
+      };
+    });
+    d.querySelectorAll("[data-bind]").forEach((el) => {
+      el.onclick = (ev) => {
+        ev.stopPropagation();
+        startBind(el.dataset.bind, el);
+      };
+    });
+
+    d.querySelector("[data-min]").onclick = () => hidePanel();
+    d.querySelector("[data-reset]").onclick = resetAll;
+    d.querySelector("[data-clear]").onclick = () => { S.enemies.clear(); log("targets cleared", "#a1a1aa"); };
+
+    let drag = false, ox = 0, oy = 0;
+    const hd = d.querySelector("[data-hd]");
+    hd.onmousedown = (e) => {
+      if (e.target.dataset.bind) return;
+      drag = true;
+      ox = e.clientX - d.offsetLeft;
+      oy = e.clientY - d.offsetTop;
+    };
+    addEventListener("mouseup", () => { drag = false; });
+    addEventListener("mousemove", (e) => {
+      if (!drag) return;
+      d.style.left = Math.max(0, e.clientX - ox) + "px";
+      d.style.top = Math.max(0, e.clientY - oy) + "px";
+    });
+  }
+
+  function buildGear() {
+    if (S.gear) return;
+    const g = document.createElement("div");
+    g.textContent = "◈";
+    g.style.cssText =
+      "position:fixed;top:14px;left:14px;width:38px;height:38px;border-radius:50%;z-index:2147483647;" +
+      "display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:17px;" +
+      "background:#0a0a0c;border:1px solid #22d3ee44;color:#22d3ee;box-shadow:0 0 18px #22d3ee33";
+    g.onclick = () => (S.panel && S.panel.style.display === "block" ? hidePanel() : showPanel());
+    document.documentElement.appendChild(g);
+    S.gear = g;
+  }
+
+  function showPanel() {
+    buildPanel();
+    S.panel.style.display = "block";
+  }
+
+  function hidePanel() {
+    if (S.panel) S.panel.style.display = "none";
+    S.binding = null;
+  }
+
+  function startBind(bindId, el) {
+    if (S.binding) {
+      S.binding.el.textContent = prettyKey(BINDS[S.binding.id]);
+      if (S.binding.id === "menu" && !BINDS.menu) S.binding.el.textContent = "—";
+    }
+    S.binding = { id: bindId, el: el };
+    el.textContent = "press…";
+  }
+
+  function resetAll() {
+    for (const k in DEFAULTS) CFG[k] = DEFAULTS[k];
+    for (const k in DEFAULT_BINDS) BINDS[k] = DEFAULT_BINDS[k];
+    S.held = Object.create(null);
+    save();
+    if (S.panel) {
+      S.panel.querySelectorAll('input[type="checkbox"]').forEach((el) => { el.checked = !!CFG[el.dataset.k]; });
+      S.panel.querySelectorAll('input[type="range"]').forEach((el) => {
+        el.value = CFG[el.dataset.s];
+        const v = S.panel.querySelector('[data-v="' + el.dataset.s + '"]');
+        if (v) v.textContent = el.value;
+      });
+      S.panel.querySelectorAll("[data-bind]").forEach((el) => { el.textContent = prettyKey(BINDS[el.dataset.bind]); });
+    }
+    log("defaults restored", "#fbbf24");
+  }
+
+  /* ---------------- key routing ---------------- */
+
+  function bindFor(code) {
+    for (const id in BINDS) if (BINDS[id] === code) return id;
+    return null;
+  }
+
+  function featureForBind(id) {
+    for (const g of FEATURES) for (const it of g.items) if (it.b === id) return it;
+    return null;
+  }
+
+  function onKeyDown(e) {
+    if (S.binding) {
+      e.preventDefault();
+      e.stopPropagation();
+      const { id, el } = S.binding;
+      if (e.code === "Escape") {
+        el.textContent = prettyKey(BINDS[id]);
+      } else if (e.code === "Backspace") {
+        BINDS[id] = null;
+        el.textContent = "—";
+        save();
+      } else {
+        BINDS[id] = e.code;
+        el.textContent = prettyKey(e.code);
+        save();
+      }
+      S.binding = null;
+      return;
+    }
+
+    const id = bindFor(e.code);
+    if (!id) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (id === "menu") {
+      if (S.panel && S.panel.style.display === "block") hidePanel();
+      else showPanel();
+      return;
+    }
+    if (HOLD_BINDS.has(id)) {
+      if (!S.held[id]) { S.held[id] = true; log("hold " + id, "#e879f9"); }
+      return;
+    }
+    const it = featureForBind(id);
+    if (it) toggleFeature(it.k);
+  }
+
+  function onKeyUp(e) {
+    const id = bindFor(e.code);
+    if (!id || !HOLD_BINDS.has(id)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    S.held[id] = false;
+  }
+
+  addEventListener("keydown", onKeyDown, true);
+  addEventListener("keyup", onKeyUp, true);
+  addEventListener("blur", () => { S.held = Object.create(null); });
+
+  /* ---------------- boot ---------------- */
+
+  installWs();
+  hookGL();
+
+  function boot() {
+    load();
+    ensureCanvas();
+    buildGear();
+    buildPanel();
+    if (!BINDS.menu) BINDS.menu = "Insert";
+    loop();
+    log("ready · click a chip to rebind", "#4ade80");
+  }
+
+  if (document.readyState === "loading") addEventListener("DOMContentLoaded", boot);
+  else boot();
+})();
