@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         2v2.io ESP + Lock-On Head Aimbot
 // @namespace    venice
-// @version      1.1.0
-// @description  ESP boxes + lock-on head aimbot (silent aim, triggerbot) for 2v2.io, floating menu with rebindable keys
+// @version      1.4.0
+// @description  ESP (box/skeleton) + lock-on aimbot and independent silent aim for 2v2.io, all toggles
 // @match        *://2v2.io/*
 // @match        *://*.2v2.io/*
 // @run-at       document-start
@@ -20,40 +20,40 @@
   const DEFAULTS = {
     esp: true,
     box: true,
+    skel: true,
     name: true,
     dist: true,
     headDot: true,
     line: false,
     maxDist: 250,
-    aim: true,
-    aimAlways: false,
-    silent: true,
+    aim: false,
+    aimFov: 200,
     visualLock: true,
     lockStrength: 0.35,
-    fov: 220,
-    fovCircle: true,
+    silent: false,
+    silentFov: 260,
     forceHead: true,
     trigger: false,
     triggerPx: 24,
+    fovCircle: true,
   };
 
   const DEFAULT_BINDS = {
     menu: "Insert",
     esp: "KeyF",
     box: "KeyB",
+    skel: "KeyK",
     name: "KeyN",
     dist: "KeyM",
     head: "KeyG",
     line: "KeyL",
     aim: "KeyX",
+    silent: "KeyV",
     head2: "KeyY",
-    always: "KeyU",
     drag: "KeyJ",
     trig: "KeyT",
     ring: "KeyO",
   };
-
-  const HOLD_BINDS = new Set(["aim"]);
 
   const CFG = Object.assign({}, DEFAULTS);
   const BINDS = Object.assign({}, DEFAULT_BINDS);
@@ -65,9 +65,9 @@
     canvas: null, ctx: null,
     panel: null, gear: null, logEl: null, statEl: null,
     logs: [],
-    locked: null,
+    lockAim: null,
+    lockSilent: null,
     lastShot: 0,
-    held: Object.create(null),
     binding: null,
     seen: new Set(),
   };
@@ -103,9 +103,7 @@
   }
 
   function save() {
-    try {
-      localStorage.setItem(STORE, JSON.stringify({ c: CFG, b: BINDS }));
-    } catch (e) {}
+    try { localStorage.setItem(STORE, JSON.stringify({ c: CFG, b: BINDS })); } catch (e) {}
   }
 
   function load() {
@@ -364,15 +362,9 @@
     return { x: (cx / cw * 0.5 + 0.5) * W, y: (1 - (cy / cw * 0.5 + 0.5)) * H, w: cw };
   }
 
-  /* ---------------- aim ---------------- */
+  /* ---------------- aim / silent ---------------- */
 
-  function aimActive() {
-    if (!CFG.aim) return false;
-    if (CFG.aimAlways) return true;
-    return !!S.held.aim;
-  }
-
-  function pickTarget(vp, W, H) {
+  function pickTarget(vp, W, H, fov) {
     const cx = W / 2, cy = H / 2;
     let best = null, bestD = Infinity;
     const t = now();
@@ -381,18 +373,13 @@
       const p = project(vp, e.x, e.y + 1.35, e.z, W, H);
       if (!p || p.w > CFG.maxDist) continue;
       const d = Math.hypot(p.x - cx, p.y - cy);
-      if (d > CFG.fov) continue;
+      if (d > fov) continue;
       if (d < bestD) { bestD = d; best = e; }
     }
     return best;
   }
 
-  function applyAim(body) {
-    const vp = activeVP(now());
-    if (!vp) return null;
-    const e = pickTarget(vp, innerWidth, innerHeight);
-    S.locked = e ? e.id : null;
-    if (!e) return null;
+  function rewriteShot(body, e) {
     const out = {};
     for (const k in body) out[k] = body[k];
     out.targetId = e.id;
@@ -404,11 +391,12 @@
   }
 
   function visualLockTick() {
-    if (!CFG.visualLock || !aimActive() || !S.locked) return;
-    const e = S.enemies.get(S.locked);
-    if (!e) return;
+    if (!CFG.aim) { S.lockAim = null; return; }
     const vp = activeVP(now());
-    if (!vp) return;
+    if (!vp) { S.lockAim = null; return; }
+    const e = pickTarget(vp, innerWidth, innerHeight, CFG.aimFov);
+    S.lockAim = e ? e.id : null;
+    if (!e || !CFG.visualLock) return;
     const p = project(vp, e.x, e.y + 1.35, e.z, innerWidth, innerHeight);
     if (!p) return;
     const dx = p.x - innerWidth / 2, dy = p.y - innerHeight / 2;
@@ -421,8 +409,10 @@
   }
 
   function triggerTick() {
-    if (!CFG.trigger || !aimActive() || !S.locked) return;
-    const e = S.enemies.get(S.locked);
+    if (!CFG.trigger) return;
+    const id = S.lockAim || S.lockSilent;
+    if (!id) return;
+    const e = S.enemies.get(id);
     if (!e) return;
     const vp = activeVP(now());
     if (!vp) return;
@@ -446,16 +436,20 @@
     if (!body || typeof body !== "object" || !("hitX" in body)) return data;
 
     if (body.targetId) remember(body.targetId, body.hitX, body.hitY, body.hitZ, body.hitName === 4 ? "head" : "body");
-    if (!aimActive() || !CFG.silent) return data;
+    if (!CFG.silent) return data;
 
-    const next = applyAim(body);
-    if (!next) return data;
+    const vp = activeVP(now());
+    if (!vp) return data;
+    const e = pickTarget(vp, innerWidth, innerHeight, CFG.silentFov);
+    S.lockSilent = e ? e.id : null;
+    if (!e) return data;
+
     try {
-      const built = buildShoot(next);
-      log("AIM " + next.targetId + " hs=" + next.hitName, "#ff6ad5");
+      const built = buildShoot(rewriteShot(body, e));
+      log("SILENT " + e.id, "#ff6ad5");
       return built.buffer.slice(built.byteOffset, built.byteOffset + built.byteLength);
-    } catch (e) {
-      log("rebuild fail " + e, "#f66");
+    } catch (err) {
+      log("rebuild fail " + err, "#f66");
       return data;
     }
   }
@@ -548,6 +542,39 @@
     addEventListener("resize", size);
   }
 
+  function drawSkeleton(ctx, cx, top, w, h, color) {
+    const headR = Math.max(3, h * 0.085);
+    const neck = top + headR * 2;
+    const pelvis = top + h * 0.56;
+    const sh = w * 0.42;
+    const lS = [cx - sh, top + h * 0.29];
+    const rS = [cx + sh, top + h * 0.29];
+    const lE = [cx - sh * 1.3, top + h * 0.45];
+    const rE = [cx + sh * 1.3, top + h * 0.45];
+    const lHp = [cx - w * 0.3, top + h * 0.94];
+    const rHp = [cx + w * 0.3, top + h * 0.94];
+    const lK = [cx - w * 0.19, top + h * 0.75];
+    const rK = [cx + w * 0.19, top + h * 0.75];
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(cx, top + headR, headR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx, neck); ctx.lineTo(cx, pelvis);
+    ctx.moveTo(lS[0], lS[1]); ctx.lineTo(rS[0], rS[1]);
+    ctx.moveTo(lS[0], lS[1]); ctx.lineTo(lE[0], lE[1]);
+    ctx.moveTo(rS[0], rS[1]); ctx.lineTo(rE[0], rE[1]);
+    ctx.moveTo(lS[0], lS[1]); ctx.lineTo(cx, pelvis);
+    ctx.moveTo(rS[0], rS[1]); ctx.lineTo(cx, pelvis);
+    ctx.moveTo(cx, pelvis); ctx.lineTo(lK[0], lK[1]);
+    ctx.moveTo(cx, pelvis); ctx.lineTo(rK[0], rK[1]);
+    ctx.moveTo(lK[0], lK[1]); ctx.lineTo(lHp[0], lHp[1]);
+    ctx.moveTo(rK[0], rK[1]); ctx.lineTo(rHp[0], rHp[1]);
+    ctx.stroke();
+  }
+
   function draw() {
     if (!S.canvas) return;
     const ctx = S.ctx;
@@ -555,12 +582,22 @@
     ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
     ctx.clearRect(0, 0, W, H);
 
-    if (CFG.fovCircle && CFG.aim) {
-      ctx.beginPath();
-      ctx.arc(W / 2, H / 2, CFG.fov, 0, Math.PI * 2);
-      ctx.strokeStyle = "rgba(0,180,255,0.25)";
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
+    if (CFG.fovCircle) {
+      if (CFG.aim) {
+        ctx.beginPath();
+        ctx.arc(W / 2, H / 2, CFG.aimFov, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(0,180,255,0.22)";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      if (CFG.silent) {
+        ctx.beginPath();
+        ctx.arc(W / 2, H / 2, CFG.silentFov, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(255,90,200,0.22)";
+        ctx.setLineDash([5, 5]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
     }
 
     const vp = activeVP(now());
@@ -581,18 +618,22 @@
       const px = (S.p5 * H) / (2 * feet.w);
       const h = Math.max(18, 1.8 * px);
       const w = h * 0.5;
-      const locked = e.id === S.locked;
+      const cx = head.x;
+      const isAim = e.id === S.lockAim;
+      const isSilent = e.id === S.lockSilent;
       const fresh = t - e.t < 3000;
+      const color = isAim ? "#ff2d55" : isSilent ? "#ff5ac8" : fresh ? "#4fc3f7" : "rgba(79,195,247,0.45)";
 
       if (CFG.esp && CFG.box) {
-        ctx.strokeStyle = locked ? "#ff2d55" : fresh ? "#4fc3f7" : "rgba(79,195,247,0.45)";
-        ctx.lineWidth = locked ? 2 : 1.2;
-        ctx.strokeRect(head.x - w / 2, head.y, w, h);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isAim || isSilent ? 2 : 1.2;
+        ctx.strokeRect(cx - w / 2, head.y, w, h);
       }
+      if (CFG.esp && CFG.skel) drawSkeleton(ctx, cx, head.y, w, h, color);
       if (CFG.headDot) {
         ctx.beginPath();
-        ctx.arc(head.x, head.y, locked ? 3.5 : 2.5, 0, Math.PI * 2);
-        ctx.fillStyle = locked ? "#ff2d55" : "#4fc3f7";
+        ctx.arc(head.x, head.y, isAim || isSilent ? 3.5 : 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = color;
         ctx.fill();
       }
       if (CFG.line) {
@@ -605,24 +646,30 @@
       }
       if (CFG.name) {
         ctx.font = "600 11px ui-monospace,monospace";
-        ctx.fillStyle = locked ? "#ff2d55" : "#dbeafe";
-        ctx.fillText(e.id, head.x - w / 2, head.y - 4);
+        ctx.fillStyle = isAim ? "#ff2d55" : isSilent ? "#ff5ac8" : "#dbeafe";
+        ctx.fillText(e.id, cx - w / 2, head.y - 4);
       }
       if (CFG.dist) {
         ctx.font = "500 10px ui-monospace,monospace";
         ctx.fillStyle = "#93c5fd";
-        ctx.fillText(Math.round(feet.w) + "m", head.x - w / 2, head.y + h + 11);
+        ctx.fillText(Math.round(feet.w) + "m", cx - w / 2, head.y + h + 11);
       }
     }
-    if (S.statEl) S.statEl.textContent = count + " tracked · " + (S.locked ? "LOCK " + S.locked : "no lock");
+
+    if (S.statEl) {
+      S.statEl.textContent = count + " tracked · " +
+        (S.lockAim ? "AIM " + S.lockAim : "") + (S.lockSilent ? " SILENT " + S.lockSilent : "") +
+        (!S.lockAim && !S.lockSilent ? "no lock" : "");
+    }
   }
 
   /* ---------------- loop ---------------- */
 
   function loop() {
     try {
+      visualLockTick();
       draw();
-      if (aimActive()) { visualLockTick(); triggerTick(); }
+      triggerTick();
     } catch (e) {}
     requestAnimationFrame(loop);
   }
@@ -635,6 +682,7 @@
       items: [
         { k: "esp", b: "esp", label: "ESP master", desc: "Show tracked players on screen" },
         { k: "box", b: "box", label: "Boxes", desc: "2D box around each target" },
+        { k: "skel", b: "skel", label: "Skeleton", desc: "Bone layout on each target" },
         { k: "name", b: "name", label: "Names", desc: "Player id above the box" },
         { k: "dist", b: "dist", label: "Distance", desc: "Metres below the box" },
         { k: "headDot", b: "head", label: "Head marker", desc: "Dot on the head anchor" },
@@ -642,35 +690,37 @@
       ],
     },
     {
-      section: "AIM",
+      section: "AIMBOT · moves your view",
       items: [
-        { k: "aim", b: "aim", label: "Aimbot", desc: "Rewrite shots onto the head", hold: true },
-        { k: "forceHead", b: "head2", label: "Always head", desc: "Hitbox 4 instead of body" },
-        { k: "aimAlways", b: "always", label: "Always on", desc: "Lock without holding a key" },
-        { k: "visualLock", b: "drag", label: "Drag crosshair", desc: "Pull your view onto target" },
+        { k: "aim", b: "aim", label: "Aimbot", desc: "Toggle crosshair lock on head", hot: true },
+        { k: "visualLock", b: "drag", label: "Lock on", desc: "Off = no pull at all" },
+        { k: "forceHead", b: "head2", label: "Head hitbox", desc: "Send hitbox 4, not body" },
+      ],
+    },
+    {
+      section: "SILENT AIM · view untouched",
+      items: [
+        { k: "silent", b: "silent", label: "Silent aim", desc: "Toggle bullet bending to head", hot: true },
       ],
     },
     {
       section: "EXTRA",
       items: [
-        { k: "trigger", b: "trig", label: "Triggerbot", desc: "Fire when head is in radius", hold: true },
-        { k: "fovCircle", b: "ring", label: "FOV ring", desc: "Draw the aim FOV circle" },
+        { k: "trigger", b: "trig", label: "Triggerbot", desc: "Auto-fire on the locked head", hot: true },
+        { k: "fovCircle", b: "ring", label: "FOV rings", desc: "Blue aimbot, pink silent" },
       ],
     },
   ];
 
   const SLIDERS = [
-    { k: "fov", label: "FOV", min: 40, max: 600, step: 1 },
+    { k: "aimFov", label: "Aimbot FOV", min: 20, max: 600, step: 1 },
+    { k: "silentFov", label: "Silent FOV", min: 20, max: 600, step: 1 },
     { k: "maxDist", label: "Max dist", min: 20, max: 600, step: 1 },
     { k: "lockStrength", label: "Lock force", min: 0.05, max: 1, step: 0.05 },
+    { k: "triggerPx", label: "Trigger radius", min: 6, max: 80, step: 1 },
   ];
 
   /* ---------------- gui ---------------- */
-
-  function setChip(bindId) {
-    const el = S.panel && S.panel.querySelector('[data-bind="' + bindId + '"]');
-    if (el) el.textContent = prettyKey(BINDS[bindId]);
-  }
 
   function syncFeature(k) {
     const el = S.panel && S.panel.querySelector('[data-k="' + k + '"]');
@@ -688,23 +738,23 @@
     if (S.panel) return;
     const d = document.createElement("div");
     d.style.cssText =
-      "position:fixed;top:56px;left:16px;z-index:2147483647;width:320px;background:#0a0a0c;" +
+      "position:fixed;top:56px;left:16px;z-index:2147483647;width:330px;background:#0a0a0c;" +
       "border:1px solid #1e1e24;border-radius:12px;color:#cbd5e1;overflow:hidden;display:none;" +
       "font:12px/1.45 ui-monospace,monospace;box-shadow:0 18px 44px rgba(0,0,0,.85)";
 
     let html =
       '<div data-hd style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;' +
       'background:#111116;border-bottom:1px solid #1c1c22;cursor:move">' +
-      '<b style="color:#fff;letter-spacing:.5px">2V2 ESP <span style="color:#4fc3f7;font-size:10px">v1.1</span></b>' +
+      '<b style="color:#fff;letter-spacing:.5px">2V2 ESP <span style="color:#4fc3f7;font-size:10px">v1.4</span></b>' +
       '<span style="display:flex;gap:6px;align-items:center">' +
-      '<button data-bind="menu" class="chip" style="border:1px solid #27272a;background:#0f0f13;color:#93c5fd;' +
+      '<button data-bind="menu" style="border:1px solid #27272a;background:#0f0f13;color:#93c5fd;' +
       'border-radius:5px;padding:2px 6px;font:inherit;font-size:10px;cursor:pointer">Insert</button>' +
       '<button data-min style="border:1px solid #27272a;background:#0f0f13;color:#a1a1aa;border-radius:5px;' +
       'padding:2px 7px;font:inherit;font-size:11px;cursor:pointer">–</button></span></div>' +
-      '<div data-body style="padding:10px 12px;max-height:66vh;overflow-y:auto;display:flex;flex-direction:column;gap:9px">';
+      '<div style="padding:10px 12px;max-height:68vh;overflow-y:auto;display:flex;flex-direction:column;gap:9px">';
 
     for (const group of FEATURES) {
-      html += '<div style="font-size:9px;letter-spacing:1.6px;color:#52525b;margin-top:2px">' + group.section + "</div>";
+      html += '<div style="font-size:9px;letter-spacing:1.4px;color:#52525b;margin-top:2px">' + group.section + "</div>";
       for (const it of group.items) {
         html +=
           '<div style="display:flex;gap:8px;align-items:center;background:#111116;border:1px solid #1c1c22;' +
@@ -713,13 +763,13 @@
           '<div style="font-size:9.5px;color:#52525b;line-height:1.35">' + it.desc + "</div></div>" +
           '<button data-bind="' + it.b + '" style="border:1px solid #27272a;background:#0f0f13;color:#93c5fd;' +
           'border-radius:5px;padding:2px 5px;font:inherit;font-size:10px;cursor:pointer;min-width:30px' +
-          (it.hold ? ";border-color:#3f2d4a;color:#e879f9" : "") + '">' + prettyKey(BINDS[it.b]) + "</button>" +
+          (it.hot ? ";border-color:#3f2d4a;color:#e879f9" : "") + '">' + prettyKey(BINDS[it.b]) + "</button>" +
           '<input type="checkbox" data-k="' + it.k + '" style="accent-color:#4fc3f7;cursor:pointer">' +
           "</div>";
       }
     }
 
-    html += '<div style="font-size:9px;letter-spacing:1.6px;color:#52525b;margin-top:2px">TUNING</div>';
+    html += '<div style="font-size:9px;letter-spacing:1.4px;color:#52525b;margin-top:2px">TUNING</div>';
     for (const sl of SLIDERS) {
       html +=
         '<div style="background:#111116;border:1px solid #1c1c22;border-radius:8px;padding:7px 9px">' +
@@ -739,7 +789,7 @@
       '<div data-log style="height:104px;overflow:auto;background:#08080a;border:1px solid #1a1a20;' +
       'border-radius:8px;padding:7px;font-size:10px"></div>' +
       '<div style="font-size:9px;color:#3f3f46;line-height:1.5">Click a key chip, then press the key to rebind ' +
-      "(Esc cancels, Backspace clears). Pink chips are hold keys.</div></div>";
+      "(Esc cancels, Backspace clears). Every key is a toggle.</div></div>";
 
     d.innerHTML = html;
     document.documentElement.appendChild(d);
@@ -760,13 +810,10 @@
       };
     });
     d.querySelectorAll("[data-bind]").forEach((el) => {
-      el.onclick = (ev) => {
-        ev.stopPropagation();
-        startBind(el.dataset.bind, el);
-      };
+      el.onclick = (ev) => { ev.stopPropagation(); startBind(el.dataset.bind, el); };
     });
 
-    d.querySelector("[data-min]").onclick = () => hidePanel();
+    d.querySelector("[data-min]").onclick = hidePanel;
     d.querySelector("[data-reset]").onclick = resetAll;
     d.querySelector("[data-clear]").onclick = () => { S.enemies.clear(); log("targets cleared", "#a1a1aa"); };
 
@@ -799,21 +846,11 @@
     S.gear = g;
   }
 
-  function showPanel() {
-    buildPanel();
-    S.panel.style.display = "block";
-  }
-
-  function hidePanel() {
-    if (S.panel) S.panel.style.display = "none";
-    S.binding = null;
-  }
+  function showPanel() { buildPanel(); S.panel.style.display = "block"; }
+  function hidePanel() { if (S.panel) S.panel.style.display = "none"; S.binding = null; }
 
   function startBind(bindId, el) {
-    if (S.binding) {
-      S.binding.el.textContent = prettyKey(BINDS[S.binding.id]);
-      if (S.binding.id === "menu" && !BINDS.menu) S.binding.el.textContent = "—";
-    }
+    if (S.binding && S.binding.el) S.binding.el.textContent = prettyKey(BINDS[S.binding.id]);
     S.binding = { id: bindId, el: el };
     el.textContent = "press…";
   }
@@ -821,7 +858,6 @@
   function resetAll() {
     for (const k in DEFAULTS) CFG[k] = DEFAULTS[k];
     for (const k in DEFAULT_BINDS) BINDS[k] = DEFAULT_BINDS[k];
-    S.held = Object.create(null);
     save();
     if (S.panel) {
       S.panel.querySelectorAll('input[type="checkbox"]').forEach((el) => { el.checked = !!CFG[el.dataset.k]; });
@@ -852,21 +888,14 @@
       e.preventDefault();
       e.stopPropagation();
       const { id, el } = S.binding;
-      if (e.code === "Escape") {
-        el.textContent = prettyKey(BINDS[id]);
-      } else if (e.code === "Backspace") {
-        BINDS[id] = null;
-        el.textContent = "—";
-        save();
-      } else {
-        BINDS[id] = e.code;
-        el.textContent = prettyKey(e.code);
-        save();
-      }
+      if (e.code === "Escape") el.textContent = prettyKey(BINDS[id]);
+      else if (e.code === "Backspace") { BINDS[id] = null; el.textContent = "—"; save(); }
+      else { BINDS[id] = e.code; el.textContent = prettyKey(e.code); save(); }
       S.binding = null;
       return;
     }
 
+    if (e.repeat) return;
     const id = bindFor(e.code);
     if (!id) return;
     e.preventDefault();
@@ -877,25 +906,11 @@
       else showPanel();
       return;
     }
-    if (HOLD_BINDS.has(id)) {
-      if (!S.held[id]) { S.held[id] = true; log("hold " + id, "#e879f9"); }
-      return;
-    }
     const it = featureForBind(id);
     if (it) toggleFeature(it.k);
   }
 
-  function onKeyUp(e) {
-    const id = bindFor(e.code);
-    if (!id || !HOLD_BINDS.has(id)) return;
-    e.preventDefault();
-    e.stopPropagation();
-    S.held[id] = false;
-  }
-
   addEventListener("keydown", onKeyDown, true);
-  addEventListener("keyup", onKeyUp, true);
-  addEventListener("blur", () => { S.held = Object.create(null); });
 
   /* ---------------- boot ---------------- */
 
